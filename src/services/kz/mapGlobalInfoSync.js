@@ -60,6 +60,7 @@ async function fetchMapFromGOKZ(mapName) {
 
     return null;
   } catch (error) {
+    if (error.response?.status === 429) throw error;
     logger.error(
       `Failed to fetch map ${mapName} from GOKZ API: ${error.message}`,
     );
@@ -109,6 +110,7 @@ async function fetchMapFromCS2KZ(mapName) {
 
     return null;
   } catch (error) {
+    if (error.response?.status === 429) throw error;
     logger.error(
       `Failed to fetch map ${mapName} from CS2KZ API: ${error.message}`,
     );
@@ -175,15 +177,21 @@ async function getMapsNeedingGlobalInfo(game) {
  * Which upstream API serves each game's map metadata.
  */
 const GAME_SOURCES = [
-  { game: "csgo", label: "CS:GO", fetch: fetchMapFromGOKZ },
-  { game: "counterstrike2", label: "CS2", fetch: fetchMapFromCS2KZ },
+  // GlobalKZ: 500 req / 5 min per IP, ~400 already used by the records scraper.
+  { game: "csgo", label: "CS:GO", fetch: fetchMapFromGOKZ, delayMs: 3000 },
+  {
+    game: "counterstrike2",
+    label: "CS2",
+    fetch: fetchMapFromCS2KZ,
+    delayMs: 100,
+  },
 ];
 
 /**
  * Refresh globalInfo for every stale map of one game.
  * @param {{game: string, label: string, fetch: Function}} source
  */
-async function updateGlobalInfoForGame({ game, label, fetch }) {
+async function updateGlobalInfoForGame({ game, label, fetch, delayMs }) {
   const maps = await getMapsNeedingGlobalInfo(game);
 
   if (maps.length === 0) {
@@ -197,15 +205,23 @@ async function updateGlobalInfoForGame({ game, label, fetch }) {
   let failCount = 0;
 
   for (const mapName of maps) {
-    const globalInfo = await fetch(mapName);
+    let globalInfo;
+    try {
+      globalInfo = await fetch(mapName);
+    } catch (error) {
+      if (error.response?.status !== 429) throw error;
+      logger.warn(
+        `${label} map API rate limited (429); stopping this cycle with ${maps.length - successCount - failCount} maps left`,
+      );
+      break;
+    }
     if (globalInfo) {
       await updateMapGlobalInfo(mapName, globalInfo, game);
       successCount++;
     } else {
       failCount++;
     }
-    // Small delay to avoid hammering the API
-    await sleep(100);
+    await sleep(delayMs);
   }
 
   logger.info(
