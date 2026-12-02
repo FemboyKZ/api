@@ -61,7 +61,7 @@ const CONCURRENCY = parseInt(process.env.KZ_SCRAPER_CONCURRENCY, 10) || 5;
 const RETRY_ATTEMPTS = 3;
 const RETRY_DELAY = 2000; // Initial retry delay in ms (exponential backoff)
 const REQUEST_DELAY = parseInt(process.env.KZ_SCRAPER_REQUEST_DELAY, 10) || 100;
-const STATE_FILE = path.join(__dirname, "../../logs/kz-scraper-state.json");
+const STATE_FILE = path.join(__dirname, "../../../logs/kz-scraper-state.json");
 const REQUEST_TIMEOUT = 10000;
 const BANS_CHECK_INTERVAL =
   parseInt(process.env.KZ_SCRAPER_BANS_INTERVAL, 10) || 300000; // 5 minutes

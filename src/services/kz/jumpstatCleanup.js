@@ -18,7 +18,7 @@ const logger = require("../../utils/logger");
 // Path to the filter configuration file
 const FILTERS_CONFIG_PATH = path.join(
   __dirname,
-  "../../config/jumpstat-filters.json",
+  "../../../config/jumpstat-filters.json",
 );
 
 // Valid operators for filter conditions
