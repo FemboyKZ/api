@@ -202,11 +202,14 @@ CREATE TABLE IF NOT EXISTS maps (
     server_port INT,
     last_played TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    globalInfo JSON DEFAULT NULL COMMENT 'GOKZ/CS2KZ API data: workshop_url, difficulty, filesize',
+    globalInfo_updated_at TIMESTAMP NULL DEFAULT NULL COMMENT 'Last time globalInfo was fetched from GOKZ/CS2KZ API',
     UNIQUE KEY unique_map_game (name, game),
     INDEX idx_name (name),
     INDEX idx_game (game),
     INDEX idx_server (server_ip, server_port),
-    INDEX idx_playtime (playtime DESC)
+    INDEX idx_playtime (playtime DESC),
+    INDEX idx_globalInfo_updated (globalInfo_updated_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS chat_messages (

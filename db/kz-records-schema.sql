@@ -1407,7 +1407,7 @@ BEGIN
   r.stage,
   CASE WHEN r.teleports = 0 THEN 0 ELSE 1 END as teleports,
   r.player_id,
-  r.steamid64,
+  p.steamid64,
   r.time,
   r.points,
   r.server_id,
