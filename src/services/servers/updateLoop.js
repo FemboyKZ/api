@@ -335,7 +335,7 @@ async function runUpdateCycle() {
   await deleteCache("cache:history:*");
 
   // Update Discord webhooks after all server queries complete
-  updateDiscordWebhooks().catch((error) => {
+  updateDiscordWebhooks(serversConfig).catch((error) => {
     logger.error("Failed to update Discord webhooks", { error: error.message });
   });
 }

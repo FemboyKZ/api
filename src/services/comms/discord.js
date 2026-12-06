@@ -106,30 +106,32 @@ function parseWebhookUrl(url) {
 /**
  * Fetch servers from database by game type
  */
-async function getServersByGame(game) {
+async function getServersByGame(game, hiddenKeys) {
   try {
     const [rows] = await pool.query(
       "SELECT * FROM servers WHERE game = ? ORDER BY port ASC",
       [game],
     );
 
-    return rows.map((server) => {
-      return {
-        ip: server.ip,
-        port: server.port,
-        game: server.game,
-        hostname: server.hostname,
-        status: server.status,
-        map: server.map,
-        players: server.player_count,
-        maxplayers: server.maxplayers,
-        bots: server.bot_count,
-        region: server.region,
-        domain: server.domain,
-        tickrate: server.tickrate,
-        playersList: parsePlayersList(server),
-      };
-    });
+    return rows
+      .filter((server) => !hiddenKeys.has(`${server.ip}:${server.port}`))
+      .map((server) => {
+        return {
+          ip: server.ip,
+          port: server.port,
+          game: server.game,
+          hostname: server.hostname,
+          status: server.status,
+          map: server.map,
+          players: server.player_count,
+          maxplayers: server.maxplayers,
+          bots: server.bot_count,
+          region: server.region,
+          domain: server.domain,
+          tickrate: server.tickrate,
+          playersList: parsePlayersList(server),
+        };
+      });
   } catch (error) {
     logger.error("Failed to fetch servers from database", {
       game,
@@ -351,17 +353,23 @@ async function sendOrUpdateMessage(webhookUrl, embeds, messageId = null) {
 
 /**
  * Update Discord webhooks for both games
+ * @param {Array} serversConfig - Parsed config/servers.json; entries with hidden: true are left out
  */
-async function updateDiscordWebhooks() {
+async function updateDiscordWebhooks(serversConfig = []) {
   if (!WEBHOOK_ENABLED) {
     logger.debug("Discord webhooks disabled");
     return;
   }
 
+  // `hidden` lives only in config, not in the servers table.
+  const hiddenKeys = new Set(
+    serversConfig.filter((s) => s.hidden).map((s) => `${s.ip}:${s.port}`),
+  );
+
   try {
     // Update CS:GO webhook
     if (WEBHOOK_CSGO) {
-      const csgoServers = await getServersByGame("csgo");
+      const csgoServers = await getServersByGame("csgo", hiddenKeys);
       if (csgoServers.length > 0) {
         const csgoEmbeds = buildEmbeds(csgoServers, "csgo");
         const newMessageId = await sendOrUpdateMessage(
@@ -378,7 +386,7 @@ async function updateDiscordWebhooks() {
 
     // Update CS2 webhook
     if (WEBHOOK_CS2) {
-      const cs2Servers = await getServersByGame("counterstrike2");
+      const cs2Servers = await getServersByGame("counterstrike2", hiddenKeys);
       if (cs2Servers.length > 0) {
         const cs2Embeds = buildEmbeds(cs2Servers, "counterstrike2");
         const newMessageId = await sendOrUpdateMessage(
