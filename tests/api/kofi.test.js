@@ -44,8 +44,11 @@ app.use("/kofi", kofiRouter);
 const ACTOR = "76561198000000001";
 const GIFT_TO = "76561198000000002";
 
-/** Connection whose FOR UPDATE select returns the given kofi_transactions row. */
-function claimConnection(tx, { insertId = 55 } = {}) {
+/**
+ * Connection whose FOR UPDATE select returns the given kofi_transactions row,
+ * and whose player_meta lookup returns the actor's verified email, if any.
+ */
+function claimConnection(tx, { insertId = 55, verifiedEmail = null } = {}) {
   const conn = {
     beginTransaction: jest.fn().mockResolvedValue(),
     commit: jest.fn().mockResolvedValue(),
@@ -55,17 +58,22 @@ function claimConnection(tx, { insertId = 55 } = {}) {
   };
   conn.query.mockImplementation(async (sql) => {
     if (sql.includes("FROM kofi_transactions")) return [tx ? [tx] : []];
+    if (sql.includes("FROM player_meta")) {
+      return [verifiedEmail ? [{ email: verifiedEmail }] : []];
+    }
     if (sql.includes("INSERT INTO pending_gifts")) return [{ insertId }];
     return [{ affectedRows: 1 }];
   });
   return conn;
 }
 
+// Owned by ACTOR through its SteamID.
 const unclaimed = {
   id: 9,
   amount_eur: "12.50",
   claim_status: "unclaimed",
-  steamid: null,
+  steamid: ACTOR,
+  email: null,
 };
 
 const sqlOf = (conn) => conn.query.mock.calls.map(([sql]) => sql).join(" | ");
@@ -145,19 +153,85 @@ describe("POST /kofi/transactions/:id/claim", () => {
     expect(insert[1]).toEqual(["gift@example.com", "12.50", ACTOR, 9]);
   });
 
-  it("falls back to the transaction's own steamid as gift source", async () => {
-    const conn = claimConnection({ ...unclaimed, steamid: GIFT_TO });
+  it("400s a gift with no actor steamid instead of borrowing the payment's", async () => {
+    const conn = claimConnection(unclaimed);
+    pool.getConnection.mockResolvedValue(conn);
+
+    const res = await request(app)
+      .post("/kofi/transactions/9/claim")
+      .send({ decision: "gift", targetEmail: "a@b.com" })
+      .expect(400);
+
+    expect(res.body.error).toBe("Valid steamid required");
+    expect(sqlOf(conn)).not.toContain("INSERT INTO pending_gifts");
+    expect(conn.rollback).toHaveBeenCalled();
+  });
+
+  it.each([
+    ["self", {}],
+    ["gift", { targetSteamid: GIFT_TO }],
+  ])(
+    "403s a %s claim on someone else's payment, crediting nothing",
+    async (decision, extra) => {
+      const conn = claimConnection({ ...unclaimed, steamid: GIFT_TO });
+      pool.getConnection.mockResolvedValue(conn);
+
+      const res = await request(app)
+        .post("/kofi/transactions/9/claim")
+        .send({ decision, steamid: ACTOR, ...extra })
+        .expect(403);
+
+      expect(res.body.error).toBe("Transaction does not belong to this player");
+      expect(creditSpend).not.toHaveBeenCalled();
+      expect(sqlOf(conn)).not.toContain("UPDATE kofi_transactions");
+      expect(conn.rollback).toHaveBeenCalled();
+      expect(conn.commit).not.toHaveBeenCalled();
+    },
+  );
+
+  it("lets the actor claim a payment made under their verified email", async () => {
+    const conn = claimConnection(
+      { ...unclaimed, steamid: null, email: "Buyer@Example.com" },
+      { verifiedEmail: "buyer@example.com" },
+    );
+    pool.getConnection.mockResolvedValue(conn);
+
+    const res = await request(app)
+      .post("/kofi/transactions/9/claim")
+      .send({ decision: "self", steamid: ACTOR })
+      .expect(200);
+
+    expect(res.body.beneficiary).toBe(ACTOR);
+    expect(creditSpend).toHaveBeenCalledWith(conn, ACTOR, "12.50");
+  });
+
+  it("403s an email-only payment when the actor's verified email differs", async () => {
+    const conn = claimConnection(
+      { ...unclaimed, steamid: null, email: "buyer@example.com" },
+      { verifiedEmail: "someone@else.com" },
+    );
     pool.getConnection.mockResolvedValue(conn);
 
     await request(app)
       .post("/kofi/transactions/9/claim")
-      .send({ decision: "gift", targetEmail: "a@b.com" })
-      .expect(200);
+      .send({ decision: "self", steamid: ACTOR })
+      .expect(403);
 
-    const insert = conn.query.mock.calls.find(([sql]) =>
-      sql.includes("INSERT INTO pending_gifts"),
-    );
-    expect(insert[1][2]).toBe(GIFT_TO);
+    expect(creditSpend).not.toHaveBeenCalled();
+  });
+
+  it("403s an email-only payment when the actor has no verified email", async () => {
+    const conn = claimConnection({
+      ...unclaimed,
+      steamid: null,
+      email: "buyer@example.com",
+    });
+    pool.getConnection.mockResolvedValue(conn);
+
+    await request(app)
+      .post("/kofi/transactions/9/claim")
+      .send({ decision: "self", steamid: ACTOR })
+      .expect(403);
   });
 
   it("404s and rolls back when the transaction is missing", async () => {
@@ -187,7 +261,7 @@ describe("POST /kofi/transactions/:id/claim", () => {
     expect(conn.rollback).toHaveBeenCalled();
   });
 
-  it("400s a self-claim with no valid steamid, after locking the row", async () => {
+  it("400s a claim with no valid steamid, after locking the row", async () => {
     const conn = claimConnection(unclaimed);
     pool.getConnection.mockResolvedValue(conn);
 
@@ -196,7 +270,7 @@ describe("POST /kofi/transactions/:id/claim", () => {
       .send({ decision: "self", steamid: "not-a-steamid" })
       .expect(400);
 
-    expect(res.body.error).toBe("Valid steamid required for self-claim");
+    expect(res.body.error).toBe("Valid steamid required");
     expect(conn.rollback).toHaveBeenCalled();
     expect(creditSpend).not.toHaveBeenCalled();
   });

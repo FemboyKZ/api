@@ -277,10 +277,26 @@ async function processKofiWebhook(raw) {
  *
  * @param {string|number} id - kofi_transactions id
  * @param {{decision: "self"|"gift", actor: string|null, targetSteamid: string|null, targetEmail: string|null}} intent
+ * The actor must own the payment: it was made under their SteamID, or under the email they have verified.
+ * Otherwise anyone could claim any unclaimed payment by id.
+ *
  * @returns {Promise<{claimStatus: string, beneficiary: string|null, pendingGiftId: number|null}
- *   | {refused: "not_found"|"already_claimed"|"actor_required"|"target_required", claimStatus?: string}>}
+ *   | {refused: "not_found"|"already_claimed"|"actor_required"|"not_owner"|"target_required", claimStatus?: string}>}
  *   Throws on any database failure, having rolled back.
  */
+async function actorOwnsTransaction(conn, tx, actor) {
+  if (tx.steamid === actor) return true;
+  if (!tx.email) return false;
+  const [rows] = await conn.query(
+    "SELECT email FROM player_meta WHERE steamid = ? AND email IS NOT NULL",
+    [actor],
+  );
+  return (
+    rows.length > 0 &&
+    normalizeEmail(rows[0].email) === normalizeEmail(tx.email)
+  );
+}
+
 async function claimTransaction(
   id,
   { decision, actor, targetSteamid, targetEmail },
@@ -290,7 +306,7 @@ async function claimTransaction(
     await conn.beginTransaction();
 
     const [rows] = await conn.query(
-      "SELECT id, amount_eur, claim_status, steamid FROM kofi_transactions WHERE id = ? FOR UPDATE",
+      "SELECT id, amount_eur, claim_status, steamid, email FROM kofi_transactions WHERE id = ? FOR UPDATE",
       [id],
     );
     if (!rows.length) {
@@ -302,16 +318,20 @@ async function claimTransaction(
       await conn.rollback();
       return { refused: "already_claimed", claimStatus: tx.claim_status };
     }
+    if (!actor) {
+      await conn.rollback();
+      return { refused: "actor_required" };
+    }
+    if (!(await actorOwnsTransaction(conn, tx, actor))) {
+      await conn.rollback();
+      return { refused: "not_owner" };
+    }
 
     let claimStatus;
     let beneficiary = null;
     let pendingGiftId = null;
 
     if (decision === "self") {
-      if (!actor) {
-        await conn.rollback();
-        return { refused: "actor_required" };
-      }
       beneficiary = actor;
       await creditSpend(conn, beneficiary, tx.amount_eur);
       claimStatus = "claimed";
@@ -325,12 +345,7 @@ async function claimTransaction(
           `INSERT INTO pending_gifts
              (kind, target_type, target_value, amount_eur, source_steamid, source_transaction_id)
            VALUES ('credit', 'email', ?, ?, ?, ?)`,
-          [
-            normalizeEmail(targetEmail),
-            tx.amount_eur,
-            actor || tx.steamid,
-            tx.id,
-          ],
+          [normalizeEmail(targetEmail), tx.amount_eur, actor, tx.id],
         );
         pendingGiftId = pg.insertId;
       } else {

@@ -319,6 +319,7 @@ router.get("/summary", adminAuth, async (req, res) => {
  *   { decision: "gift", steamid, targetSteamid }          -> credit a member
  *   { decision: "gift", steamid, targetEmail }            -> pending gift (unregistered)
  * `steamid` is the acting/claiming player (recorded as gifter for gifts).
+ * It is required, and must own the payment: the payment carries that SteamID, or the email that player has verified.
  */
 /**
  * @swagger
@@ -346,14 +347,14 @@ router.get("/summary", adminAuth, async (req, res) => {
  *         application/json:
  *           schema:
  *             type: object
- *             required: [decision]
+ *             required: [decision, steamid]
  *             properties:
  *               decision:
  *                 type: string
  *                 enum: [self, gift]
  *               steamid:
  *                 type: string
- *                 description: Claiming buyer
+ *                 description: Claiming buyer; must own the payment (its SteamID or verified email)
  *               targetSteamid:
  *                 type: string
  *                 description: Gift recipient, when decision is gift
@@ -364,9 +365,11 @@ router.get("/summary", adminAuth, async (req, res) => {
  *       200:
  *         description: Transaction claimed
  *       400:
- *         description: decision must be self or gift
+ *         description: Invalid decision, steamid or gift target
  *       401:
  *         description: Missing or invalid API key
+ *       403:
+ *         description: Payment does not belong to the claiming player
  *       404:
  *         description: Transaction not found
  *       409:
@@ -395,7 +398,8 @@ router.post("/transactions/:id/claim", adminAuth, async (req, res) => {
       const refusals = {
         not_found: [404, "Transaction not found"],
         already_claimed: [409, `Already ${result.claimStatus}`],
-        actor_required: [400, "Valid steamid required for self-claim"],
+        actor_required: [400, "Valid steamid required"],
+        not_owner: [403, "Transaction does not belong to this player"],
         target_required: [400, "gift requires targetSteamid or targetEmail"],
       };
       const [status, error] = refusals[result.refused];
