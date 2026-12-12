@@ -21,6 +21,7 @@ const {
   clearServerLive,
 } = require("../services/servers/presence");
 const { deleteCache } = require("../db/redis");
+const { splitModeDeltas } = require("../services/servers/playtimeModes");
 const {
   emitServerUpdate,
   emitServerStatusChange,
@@ -305,38 +306,28 @@ router.post("/", async (req, res) => {
       // Per-gamemode playtime:
       // merge-add the deltas the plugin reports for this interval.
       // `playtime` above stays the total.
-      // cs2kz servers send no breakdown, so they keep total-only.
       const modeDeltas = player.playtime_modes;
       if (modeDeltas && typeof modeDeltas === "object") {
-        // gokz (csgo): kz_vanilla / kz_simple / kz_timer.
-        // cs2kz (counterstrike2): vnl / ckz.
-        const ALLOWED_MODES = [
-          "kz_vanilla",
-          "kz_simple",
-          "kz_timer",
-          "cs2kz_vnl",
-          "cs2kz_ckz",
-        ];
-        const setExprs = [];
-        const setVals = [];
-        for (const key of ALLOWED_MODES) {
-          if (!(key in modeDeltas)) continue; // only modes the plugin reported
-          const raw = Number(modeDeltas[key]);
-          if (!Number.isFinite(raw) || raw <= 0) continue; // no data this interval, leave any accrued value alone
-
-          // Clamp per report to guard against a buggy/abusive delta.
-          const delta = Math.min(Math.round(raw), 3600);
-          setExprs.push(
-            `'$."${key}"', COALESCE(JSON_EXTRACT(playtime_modes, '$."${key}"'), 0) + ?`,
-          );
-          setVals.push(delta);
+        const { deltas, foreign } = splitModeDeltas(game, modeDeltas);
+        if (foreign.length > 0) {
+          // Plugin and registered game disagree:
+          // fix the server's game in config/servers.json and the servers table.
+          logger.warn("Ignoring playtime modes of another game", {
+            server: `${ip}:${port}`,
+            game,
+            modes: foreign,
+          });
         }
-        if (setExprs.length > 0) {
+        if (deltas.length > 0) {
+          const setExprs = deltas.map(
+            ([key]) =>
+              `'$."${key}"', COALESCE(JSON_EXTRACT(playtime_modes, '$."${key}"'), 0) + ?`,
+          );
           await pool.query(
             `UPDATE players
              SET playtime_modes = JSON_SET(COALESCE(playtime_modes, JSON_OBJECT()), ${setExprs.join(", ")})
              WHERE steamid = ? AND game = ?`,
-            [...setVals, player.steamid, game],
+            [...deltas.map(([, secs]) => secs), player.steamid, game],
           );
         }
       }
