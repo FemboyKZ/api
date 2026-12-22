@@ -8,8 +8,10 @@ jest.mock("../../../src/services/comms/websocket", () => ({
   emitChatMessage: jest.fn(),
 }));
 
+const pool = require("../../../src/db");
 const {
   addMessage,
+  listServers,
   sanitizeMessage,
   loadServerLookup,
   wait,
@@ -17,6 +19,9 @@ const {
 } = require("../../../src/services/comms/chat");
 
 const SERVER = { ip: "10.0.0.1", port: 27015 };
+const CS2_SERVER = { ip: "10.0.0.2", port: 27015 };
+const HIDDEN_SERVER = { ip: "10.0.0.3", port: 27015 };
+const keyOf = ({ ip, port }) => `${ip}:${port}`;
 
 // A high surrogate not followed by a low one (or vice versa):
 // invalid UTF-16 that serializes to JSON the game plugins refuse to parse.
@@ -26,13 +31,13 @@ const LONE_SURROGATE =
 beforeAll(() => {
   // loadServerLookup reads config/servers.json relative to cwd;
   // stub the read so the test owns the registry instead of depending on production config.
-  jest
-    .spyOn(fs, "readFileSync")
-    .mockReturnValue(
-      JSON.stringify([
-        { ...SERVER, alias: "TEST #1", game: "csgo", region: "eu" },
-      ]),
-    );
+  jest.spyOn(fs, "readFileSync").mockReturnValue(
+    JSON.stringify([
+      { ...SERVER, alias: "TEST #1", game: "csgo", region: "eu" },
+      { ...CS2_SERVER, alias: "TEST #2", game: "counterstrike2" },
+      { ...HIDDEN_SERVER, alias: "TEST #3", game: "csgo", hidden: true },
+    ]),
+  );
   loadServerLookup();
   fs.readFileSync.mockRestore();
 });
@@ -120,5 +125,82 @@ describe("cross-chat stream batching", () => {
     const result = await wait(first.id - 1, null, 1000).promise;
     expect(result.messages).toHaveLength(2);
     expect(result.cursor).toBe(last.id);
+  });
+});
+
+describe("cross-chat per-reader fields", () => {
+  const read = async (id, reader) =>
+    (await wait(id - 1, reader && keyOf(reader), 1000).promise).messages[0];
+
+  it("sends the sender's SteamID64, or null without a valid one", async () => {
+    const known = addMessage({
+      ...SERVER,
+      steamid: "STEAM_1:1:12345",
+      name: "dots",
+      message: "a",
+    });
+    expect((await read(known.id)).steamid).toBe("76561197960290419");
+
+    const unknown = addMessage({ ...SERVER, name: "dots", message: "b" });
+    expect((await read(unknown.id)).steamid).toBeNull();
+  });
+
+  it("marks the sender muted only for readers of a game they hide", async () => {
+    const { id } = addMessage({
+      ...HIDDEN_SERVER,
+      name: "dots",
+      message: "hi",
+      hiddenGames: ["counterstrike2"],
+    });
+    expect((await read(id, CS2_SERVER)).muted).toBe(true);
+    expect((await read(id, SERVER)).muted).toBe(false);
+  });
+
+  it("ignores a hidden game list that is not one", async () => {
+    const { id } = addMessage({
+      ...SERVER,
+      name: "dots",
+      message: "hi",
+      hiddenGames: "counterstrike2",
+    });
+    expect((await read(id, CS2_SERVER)).muted).toBe(false);
+  });
+});
+
+describe("cross-chat server list", () => {
+  const row = (server, players) => ({
+    ...server,
+    map: "kz_grotto",
+    players_list: JSON.stringify(players),
+  });
+
+  it("lists other online servers with the players that can be muted", async () => {
+    pool.query.mockResolvedValueOnce([
+      [
+        row(SERVER, [{ steamid: "76561197960290419", name: "own" }]),
+        row(CS2_SERVER, [
+          { steamid: "76561197960290419", name: "a\x07b", ip: "1.2.3.4" },
+          { name: "no steamid" },
+        ]),
+        row(HIDDEN_SERVER, [{ steamid: "76561197960290419", name: "x" }]),
+        row({ ip: "10.0.0.9", port: 1 }, []), // not in servers.json
+      ],
+    ]);
+
+    expect(await listServers(keyOf(SERVER))).toEqual([
+      {
+        alias: "TEST #2",
+        game: "counterstrike2",
+        region: null,
+        map: "kz_grotto",
+        players: [{ steamid: "76561197960290419", name: "ab" }],
+      },
+    ]);
+  });
+
+  it("leaves out servers that are offline", async () => {
+    pool.query.mockResolvedValueOnce([[row(SERVER, [])]]);
+    const aliases = (await listServers(null)).map((s) => s.alias);
+    expect(aliases).toEqual(["TEST #1"]);
   });
 });

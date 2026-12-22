@@ -24,6 +24,7 @@ const {
   sanitizePlayerName,
   convertToSteamID64,
 } = require("../../utils/validators");
+const { parsePlayersList } = require("../../utils/playersList");
 const { emitChatMessage } = require("./websocket");
 
 const RING_CAPACITY = 300; // messages kept in memory for late readers
@@ -33,7 +34,7 @@ const MAX_MESSAGE_BYTES = 512;
 const MAX_NAME_BYTES = 64;
 const RETENTION_DAYS = 30; // chat_messages older than this are pruned
 
-// ip:port -> { alias, game, region }
+// ip:port -> { alias, game, region, hidden }
 let serverLookup = new Map();
 
 // Ring buffer of recent messages; each entry is the full internal record.
@@ -58,6 +59,7 @@ function loadServerLookup() {
         alias: s.alias,
         game: s.game || "unknown",
         region: s.region || null,
+        hidden: !!s.hidden,
       });
     }
     serverLookup = map;
@@ -104,9 +106,12 @@ function headId() {
  * (the caller's own server already showed them locally).
  */
 function getSince(after, excludeKey) {
+  const readerGame = serverLookup.get(excludeKey)?.game;
   const out = [];
   for (const m of ring) {
-    if (m.id > after && m.serverKey !== excludeKey) out.push(toWire(m));
+    if (m.id > after && m.serverKey !== excludeKey) {
+      out.push(toWire(m, readerGame));
+    }
   }
   return out;
 }
@@ -125,16 +130,50 @@ function batchSince(after, excludeKey) {
 }
 
 // Lean shape sent to the game servers.
-function toWire(m) {
+// `muted` also covers a sender who hides only the reader's game.
+function toWire(m, readerGame) {
   return {
     id: m.id,
     alias: m.alias,
     game: m.game,
+    steamid: m.steamid,
     name: m.name,
     message: m.message,
     team: m.team,
-    muted: m.muted,
+    muted: m.muted || m.hiddenGames.includes(readerGame),
   };
+}
+
+function cleanPlayerName(name) {
+  return truncateBytes(sanitizePlayerName(name) || "Unknown", MAX_NAME_BYTES);
+}
+
+/** Online servers for the plugins' mute menus. Players without a SteamID can't be muted, so they are left out. */
+async function listServers(excludeKey) {
+  const [rows] = await pool.query(
+    "SELECT ip, port, map, players_list FROM servers WHERE status = 1",
+  );
+  const online = new Map(rows.map((row) => [`${row.ip}:${row.port}`, row]));
+
+  const servers = [];
+  for (const [key, cfg] of serverLookup) {
+    const row = online.get(key);
+    if (!row || cfg.hidden || key === excludeKey) continue;
+
+    servers.push({
+      alias: cfg.alias,
+      game: cfg.game,
+      region: cfg.region,
+      map: row.map || "",
+      players: parsePlayersList(row)
+        .map((p) => ({
+          steamid: convertToSteamID64(p.steamid),
+          name: cleanPlayerName(p.name),
+        }))
+        .filter((p) => p.steamid),
+    });
+  }
+  return servers;
 }
 
 function removeWaiter(w) {
@@ -148,15 +187,20 @@ function removeWaiter(w) {
  * Ingest a chat line. Returns the stored record, or null when the message is
  * unusable, or { error } when the origin server is unknown.
  */
-function addMessage({ ip, port, steamid, name, message, team, muted }) {
+function addMessage({
+  ip,
+  port,
+  steamid,
+  name,
+  message,
+  team,
+  muted,
+  hiddenGames,
+}) {
   const serverKey = `${ip}:${port}`;
   const cfg = serverLookup.get(serverKey);
   if (!cfg) return { error: "Server not registered" };
 
-  const cleanName = truncateBytes(
-    sanitizePlayerName(name) || "Unknown",
-    MAX_NAME_BYTES,
-  );
   const cleanMsg = sanitizeMessage(message);
   if (!cleanMsg) return null; // empty after sanitization, nothing to relay
 
@@ -169,10 +213,11 @@ function addMessage({ ip, port, steamid, name, message, team, muted }) {
     game: cfg.game,
     region: cfg.region,
     steamid: convertToSteamID64(steamid) || null,
-    name: cleanName,
+    name: cleanPlayerName(name),
     message: cleanMsg,
     team: team ? 1 : 0,
     muted: !!muted,
+    hiddenGames: Array.isArray(hiddenGames) ? hiddenGames : [],
     ts: Date.now(),
   };
 
@@ -321,6 +366,7 @@ module.exports = {
   startChatCleanupJob,
   stopChatCleanupJob,
   addMessage,
+  listServers,
   wait,
   headId,
   // exposed for tests
